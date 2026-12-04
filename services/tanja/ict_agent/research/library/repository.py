@@ -89,3 +89,50 @@ class Library:
                     (row['video_id'],row['cue_start'],row['cue_end_exclusive']))]
                 results.append(row)
             return results
+
+
+class FullContextLibrary(Library):
+    """The frozen 2,515-rule offline release using the existing read-only library."""
+
+    index_sha256 = 'aee35a32666d25175275293fbae5e3d5f2ccc0fff0840fc810aabb2f8eef25a4'
+    supplement_sha256 = '2a575d24faa9d21416cd26fff2c6ec73d4426e8118dd9bc68df5603b3e1589fc'
+    release_id = '72d72f7bcb828c2fc2c4c24b+p0-7474cc6be851+recovered-tp-16-research'
+
+    def __init__(self, database, supplement):
+        import gzip
+        import hashlib
+
+        super().__init__(database)
+        with self.path.open('rb') as index:
+            if hashlib.file_digest(index, 'sha256').hexdigest() != self.index_sha256:
+                raise ValueError('FULL_CONTEXT_INDEX_CHANGED')
+        with gzip.open(supplement, 'rb') as source:
+            body = source.read()
+        if hashlib.sha256(body).hexdigest() != self.supplement_sha256:
+            raise ValueError('FULL_CONTEXT_PASSAGES_CHANGED')
+        data = json.loads(body)
+        self.links = data['candidate_links']
+        self.candidate = frozenset(self.links)
+        self.by_video = data['recovered_by_video']
+        self.recovered = frozenset(rid for ids in self.by_video.values() for rid in ids)
+        self._supplement = data['passages']
+        if (data['release'] != self.release_id or len(self.candidate) != 57 or len(self.recovered) != 16
+                or set(self._supplement) != self.candidate | self.recovered):
+            raise ValueError('FULL_CONTEXT_OVERLAY_CHANGED')
+
+    def summary(self):
+        return {**super().summary(), 'release_id': self.release_id}
+
+    def catalogue(self):
+        rows = super().catalogue()
+        for row in rows:
+            supporting = set(row['supporting_rule_ids'])
+            row['supporting_rule_ids'].extend(rid for rid, parents in self.links.items() if supporting.intersection(parents))
+        return rows
+
+    def rule(self, ident):
+        if ident not in self._supplement:
+            return super().rule(ident)
+        with self.read() as db:
+            row = db.execute('SELECT payload FROM rules WHERE id=?', (ident,)).fetchone()
+        return dict(rule=json.loads(row[0]), passages=self._supplement[ident], text_is_not_chart_verification=True)

@@ -19,3 +19,7 @@
 | P3 | OUT_OF_SCOPE | Nowy moduł nie jest podłączony do realnych zleceń. Integracja wykonawcza i autoryzacja handlu to odrębny etap po walidacji. |
 
 Powrót do wdrożenia nie wymaga ponownej zgody na wcześniej zatwierdzone 8 USD ani na samo wdrożenie. Ewentualne zwiększenie kosztu infrastruktury, limitu API albo zmiana istniejących flag handlu wymaga osobnej decyzji.
+
+## FullContext-RAG — offline research
+
+After the owner sets AgentSignals to Private, refresh the upstream refs, confirm the integration ancestry and publish the dedicated offline version. Verify the commit and annotated tag remotely before opening a separate fixed-target comparison on the original 40 fills.

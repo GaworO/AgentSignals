@@ -88,7 +88,8 @@ def initialize(store):
         memory_initialize(db)
 
 
-def prepare(store,snapshot_id,*,variant='C_LLM_RAG',max_bytes=350000,knowledge=None,memory_store=None,include_prior=True):
+def prepare(store,snapshot_id,*,variant='C_LLM_RAG',max_bytes=350000,knowledge=None,memory_store=None,include_prior=True,
+            full_context=None):
     if variant not in ('B_LLM_NO_RAG','C_LLM_RAG'):raise ValueError('VARIANT')
     snapshot=store.snapshot(snapshot_id)
     if not snapshot:raise ValueError('UNKNOWN_SNAPSHOT')
@@ -97,6 +98,10 @@ def prepare(store,snapshot_id,*,variant='C_LLM_RAG',max_bytes=350000,knowledge=N
         retrieved=knowledge.contextual(snapshot['context'],snapshot['events'])
         p['source_records']=retrieved['records'];p['audit_notes']=retrieved['audit_notes']
         p['retrieval_manifest']={k:retrieved[k] for k in ('knowledge_version','index_version','queries','method')}
+    if full_context is not None:
+        if variant != 'C_LLM_RAG' or knowledge is not None:
+            raise ValueError('FULL_CONTEXT_REQUIRES_FROZEN_RAG')
+        _attach_full_context(p, **full_context)
     hypotheses={h['id']:dict(h,setup_id=s['id'],state=s['state'],symbol=s['symbol'],contract=s['contract']) for s in snapshot['setups'] for h in s['hypotheses']}
     # Stable context hypotheses let the model reason even before the exploratory
     # sweep/MSS/FVG detector has found an opportunity. They grant no execution gate.
@@ -146,7 +151,7 @@ def prepare(store,snapshot_id,*,variant='C_LLM_RAG',max_bytes=350000,knowledge=N
         for setup in p['snapshot']['setups']:
             setup.pop('source_rule_ids',None);setup.pop('source_limits',None);setup.pop('model_families',None)
             for h in setup['hypotheses']:h.pop('source_rule_ids',None)
-    while len(encode(p).encode())>max_bytes and len(p['source_records'])>2:
+    while full_context is None and len(encode(p).encode())>max_bytes and len(p['source_records'])>2:
         p['source_records'].pop()
     p['packet_coverage']=dict(market_anchors='ALL_REFERENCED_AS_OF_ANCHORS',source_records=len(p['source_records']),
         omitted_source_records=all_source_count-len(p['source_records']),
@@ -154,6 +159,63 @@ def prepare(store,snapshot_id,*,variant='C_LLM_RAG',max_bytes=350000,knowledge=N
         source_selection='WHOLE_RECORDS_IN_RETRIEVAL_ORDER; all exceptions in retained records preserved')
     if len(encode(p).encode())>max_bytes:raise ValueError('PACKET_OVER_BUDGET_NO_SILENT_MARKET_TRUNCATION')
     return p
+
+
+def _full_context_evidence(library, context, history, purpose):
+    from .research.context_intelligence.contextual_retrieval import ContextRetriever
+    from .research.context_intelligence.full_context import validate_sources
+    from .research.context_intelligence.full_context_retrieval import pick
+    from .research.library.repository import FullContextLibrary
+
+    if not isinstance(library, FullContextLibrary):
+        raise ValueError('FROZEN_FULL_CONTEXT_LIBRARY_REQUIRED')
+    rules, programs, trace = pick(ContextRetriever(library), context, history, purpose)
+    validate_sources(rules, trace['delivered_ids'], trace['searched_rules'])
+    return rules, programs, trace
+
+
+def _attach_full_context(packet, *, library, context, history, purpose):
+    from .research.context_intelligence.full_context import VERSION as FULL_CONTEXT_VERSION, market_payload
+
+    snapshot = packet['snapshot']
+    if len(context['instruments']) != 1:
+        raise ValueError('FULL_CONTEXT_REQUIRES_ONE_FOCUSED_CONTRACT')
+    focus = context['instruments'][0]
+    if (snapshot['as_of'] != context['as_of'] or focus['symbol'] not in snapshot['context']
+            or snapshot['context'][focus['symbol']]['contract'] != focus['contract']):
+        raise ValueError('FULL_CONTEXT_SNAPSHOT_BINDING')
+    last = snapshot['context'][focus['symbol']]['latest']
+    if not last or not history['ohlc']['M1'] or [last[k] for k in ('ts','open','high','low','close','end')] != history['ohlc']['M1'][-1]:
+        raise ValueError('FULL_CONTEXT_M1_BINDING')
+    rules, programs, trace = _full_context_evidence(library, context, history, purpose)
+    packet['source_records'] = rules
+    packet['audit_notes'] = []
+    packet['knowledge_scope'] = 'FROZEN_REVIEWED_AND_RESEARCH_OVERLAY'
+    packet['retrieval_manifest'] = dict(version=trace['version'], knowledge_version=trace['library_release'],
+        queries=trace['queries'], indexed_records=trace['searched_rules'], delivered_ids=trace['delivered_ids'],
+        programs=programs, method=trace['ranking'])
+    packet['full_context'] = dict(version=FULL_CONTEXT_VERSION, purpose=purpose, market=market_payload(history))
+
+
+def prepare_offline_decision(*, library, context, history, purpose, original_wire, base_prompt, action_contract):
+    """Enrich an existing paper/replay entry or management checkpoint.
+
+    The replay caller retains its original action validation, cadence and
+    simulator. This creates a model input and source receipt and never routes a
+    response to an order or state handler.
+    """
+    from .research.context_intelligence.full_context import assemble
+
+    now = datetime.fromtimestamp(context['as_of'], ZoneInfo('America/New_York'))
+    latest = history['ohlc']['M1']
+    if (original_wire['cut'] != now.hour * 60 + now.minute or not latest or latest[-1][5] != context['as_of']
+            or list(original_wire['market']['M1'][-1][1:]) != latest[-1][1:5]):
+        raise ValueError('FULL_CONTEXT_M1_BINDING')
+    rules, programs, trace = _full_context_evidence(library, context, history, purpose)
+    packet = assemble(original_wire=original_wire, base_prompt=base_prompt, action_contract=action_contract,
+        purpose=purpose, history=history, cutoff=context['as_of'], contract=history['contract'],
+        rules=rules, programs=programs, retrieved_ids=trace['delivered_ids'], indexed_rule_count=trace['searched_rules'])
+    return packet, trace
 
 
 def numeric_binding(fact,p,*,symbol=None,contract=None,price=False):
@@ -302,7 +364,11 @@ def canonical_answer(answer,packet):
 
 def request_body(packet,model,output_tokens,effort='medium'):
     if effort not in ('none','low','medium','high','xhigh'):raise ValueError('REASONING_EFFORT')
-    return dict(model=model,service_tier='default',store=False,instructions=PROMPT,input=encode(wire_packet(packet)),
+    instructions = PROMPT
+    if 'full_context' in packet:
+        from .research.context_intelligence.full_context import CONTEXT_NOTICE
+        instructions += '\n\n' + CONTEXT_NOTICE
+    return dict(model=model,service_tier='default',store=False,instructions=instructions,input=encode(wire_packet(packet)),
         max_output_tokens=output_tokens,reasoning={'effort':effort},
         text=dict(format=dict(type='json_schema',name='ict_reasoning',strict=True,schema=wire_schema(packet))))
 

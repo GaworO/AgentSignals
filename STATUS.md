@@ -11,3 +11,9 @@ Private knowledge release `f674585237afa449a421` is installed and all 143 manife
 November 20 feed has no missing NYAM minutes through 11:30 NY across NQ/MNQ/ES. Dated reference streams ESZ2026/NQZ2026/MNQZ2026 exist; price equivalence is still being checked. The separate external replay writer preserves original receipt times and does not load history into the HTTP worker. API calls and session analysis are NOT_ANALYZED at this release checkpoint.
 
 See `NYAM_AI_ICT_2026-11-20.md`; it will be updated with actual paid outcomes after production health verification.
+
+## 4 December 2026 — FullContext-RAG offline baseline
+
+Integrated the frozen Version E evidence path on a local branch based on the protected native Knowledge Library. The offline request uses the existing reasoning and market components with 2,515 indexed records, complete retrieved passages and a 1,658-bar target. The original freeze is independently preserved. See [the release and reproduction notes](docs/ict-ai-trader/full-context-rag-v1.md). Private remote verification gates the follow-on 40-fill diagnostic.
+
+Offline verification: 629 tests passed on the AgentSignals integration branch with external sockets disabled. The E04 parity fixture matched exact OHLC, eleven query sets, delivered passages and source programs. Research artifacts remain outside the commit.
