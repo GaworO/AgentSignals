@@ -36,6 +36,10 @@ import builder_crosstrade
 import ab_v3_live  # V3 broker-confirmed monitor; LIVE blocked until integration validated
 import ab_v3_tv
 import execution_policy
+import ab_native_entry
+import ab_position_manager
+import ab_ai_context
+import news_calendar
 import tv_seconds_feed
 import forex_pnl   # forexpnl - joined forex-only P&L (isolated add-on)
 import fxguard     # /fxguard - joined forex Auto-Executor view (isolated add-on)
@@ -191,7 +195,8 @@ def _exec_order(x, text=None):
     if builder_crosstrade.provider() == 'invalid':
         return dict(sent=False,status=400,reason='invalid_order_provider',qty=0)
     native = builder_crosstrade.selected()
-    if native and (not x.get('_v3_directional') or not x.get('_continuation_order_id') or x.get('_test_signal')):
+    native_ab = native and execution_policy.mode() == 'AB_ONLY' and execution_policy.signal_family(x) == 'A/B'
+    if native and not native_ab and (not x.get('_v3_directional') or not x.get('_continuation_order_id') or x.get('_test_signal')):
         return dict(sent=False,status=400,reason='native_route_requires_prepared_v3_entry',qty=0)
     url = os.environ.get('EXEC_WEBHOOK', '')
     if not native and (not url or requests is None): return {"sent": False, "reason": ("EXEC_WEBHOOK not set" if not url else "requests missing")}
@@ -206,6 +211,14 @@ def _exec_order(x, text=None):
         _risk_override = x.get('_risk_pct_override')
         _risk_budget_usd = x.get('_risk_budget_usd')
         _strict_risk = bool(x.get('_strict_risk_budget'))
+        _account_qty_cap = None
+        if native and not native_ab and _strict_risk:
+            import directional_risk_revalidation
+            _sizing = directional_risk_revalidation.size_for_entry(x)
+            if not _sizing['allowed']:
+                return dict(sent=False,reason=_sizing['reason'],qty=0,risk_sizing=_sizing)
+            _account_qty_cap = _sizing['max_quantity']
+            _risk_budget_usd = _sizing.get('strategy_budget_usd',_risk_budget_usd)
         if _strict_risk:
             try:
                 _sf = (live_emit.size_for_budget(e, sl, _risk_budget_usd)
@@ -264,9 +277,20 @@ def _exec_order(x, text=None):
             qty = min(qty, int(_cap))
         if x.get('_group_qty_cap') is not None:
             qty = min(qty, int(x['_group_qty_cap']))
+        if _account_qty_cap is not None:
+            # Reapply after all legacy multipliers/overrides; never expand risk.
+            qty = min(qty, _account_qty_cap)
         if _strict_risk and qty < 1:
             return {"sent": False, "reason": "risk_budget_below_one_contract", "qty": 0}
         qty = max(1, int(qty))
+        if _account_qty_cap is not None:
+            import execution_trace
+            execution_trace.record(x['_continuation_order_id'],'directional_entry_sizing',
+                direction=x['dir'],entry=e,structural_sl=sl,sl_distance_points=R,
+                stop_risk_per_contract_usd=R*2,
+                cost_inclusive_risk_per_contract_usd=_sizing['risk_per_contract_usd'],
+                selected_quantity=qty,gross_2r_tp=tp,
+                original_target=x.get('TP'),account_capacity=_sizing)
         _tk = float(os.environ.get('EXEC_TICK', '0.25') or 0)   # tick-align prices before the broker
         def _t(p):                                                 # sees them (OTE math emits 29043.43;
             return round(round(p / _tk) * _tk, 6) if _tk > 0 else round(p, 2)   # MNQ trades in 0.25s)
@@ -345,9 +369,24 @@ def _exec_order(x, text=None):
                 if len(legs) != 1:
                     return dict(sent=False,status=400,reason='native_split_entry_not_supported',qty=0)
                 try:
+                    if native_ab:
+                        if x.get('_test_signal'):
+                            return dict(sent=False,status=400,reason='ab_no_test_orders',qty=0)
+                        oid = ab_native_entry.prepare(x,payload,live_emit.key(x),ab_v3_live)
+                        try:
+                            result = builder_crosstrade.submit(payload,oid)
+                        except Exception:
+                            ab_native_entry.record_result(ab_v3_live,oid,dict(submission_unknown=True))
+                            raise
+                        ab_native_entry.record_result(ab_v3_live,oid,result)
+                        return result
                     return builder_crosstrade.submit(payload,x['_continuation_order_id'])
-                except builder_crosstrade.TransportError as exc:
+                except (builder_crosstrade.TransportError, ValueError) as exc:
                     return dict(sent=False,status=400,reason=str(exc),qty=qty,provider='crosstrade')
+            if x.get('_v3_directional'):
+                # The legacy HTTP adapter cannot prove fills and does not carry
+                # the final quote/thesis/risk evidence required for Directional.
+                return dict(sent=False,status=422,reason='directional_verified_native_adapter_required',qty=qty)
             try:
                 r = requests.post(url, json=payload, timeout=10)
                 st = getattr(r, 'status_code', None)
@@ -433,6 +472,8 @@ def _prepare_ab_siblings(repx):
     setups, not the second leg of this same A/B signal.
     """
     repx['_strat'] = repx.get('_strat', 'A/B')
+    if execution_policy.mode() == 'AB_ONLY' and builder_crosstrade.selected():
+        return ab_native_entry.configure_signal(repx) if repx['_strat'] == 'A/B' else [repx]
     acct = float(os.environ.get('ACCOUNT', '100000') or 100000)
     deep_pct = float(os.environ.get('RISK_PCT', '0.5') or 0.5)
     repx['_planned_group_risk_usd'] = max(0.0, acct * deep_pct / 100.0)
@@ -656,33 +697,18 @@ def _detect():
 
 # ====== KALENDARZ NEWSOW (ForexFactory weekly) + FLAGI NO-TRADE ======
 HIGH = {'CPI','Core CPI','Non-Farm','NFP','PPI','GDP','Core PCE','PCE','ISM','FOMC','Federal Funds','Powell'}
-_cal = {'at': None, 'events': [], 'raw_events': []}   # execution tuples + richer Monitor-only metadata
+_calendar = news_calendar.Calendar(os.path.join(DATA_DIR, 'news_calendar.json'))
+_cal = _calendar.view()
 def _load_calendar():
-    if requests is None: return
-    if _cal['at'] and (dt.datetime.utcnow()-_cal['at']).total_seconds() < 6*3600: return
-    try:
-        r=requests.get('https://nfs.faireconomy.media/ff_calendar_thisweek.json', timeout=15)
-        evs=[]; raw=[]
-        for e in r.json():
-            if str(e.get('impact','')).lower()!='high': continue
-            t=dt.datetime.fromisoformat(e['date']).timestamp()
-            title=e.get('title','event')
-            evs.append((t, title))
-            raw.append(dict(epoch=t, title=title, country=e.get('country') or e.get('currency') or '',
-                            impact='high', source='ForexFactory'))
-        _cal['events']=evs; _cal['raw_events']=raw; _cal['at']=dt.datetime.utcnow()
-    except Exception as ex:
-        print('[cal] blad pobierania:', ex, flush=True)   # guard side: NEWS_STRICT=1 blokuje sendy gdy kalendarz nieosiagalny >24h
+    global _cal
+    if requests is not None:
+        _calendar.refresh(requests)
+    _cal = _calendar.view()
 
 def _cal_age_h():
-    """Hours since the last SUCCESSFUL ForexFactory calendar fetch (None = never). Feeds the
-    fail-closed news gate: can't verify news => guard blocks unattended sends (NEWS_STRICT)."""
-    try:
-        _load_calendar()
-        if not _cal['at']: return None
-        return (dt.datetime.utcnow() - _cal['at']).total_seconds() / 3600.0
-    except Exception:
-        return None
+    """Age of validated current-week data; failures never reset its receipt time."""
+    _load_calendar()
+    return _calendar.age_hours()
 
 
 def _market_context_news():
@@ -824,6 +850,18 @@ def _continuation_live_budget(profile):
 
 def _directional_live_budget(profile):
     """Separate capped risk switch for A/B Directional; never borrows Continuation config."""
+    import directional_account_limits
+    import builder_broker_sync
+    try:
+        if directional_account_limits.equity_percent_mode():
+            sync=builder_broker_sync.instance()
+            # This computes a budget, not dispatch authorization. Sizing and
+            # FinalRevalidator independently refresh/reconcile before entry.
+            if not sync.enabled or not sync.state()['current']:
+                return 0.0
+            return directional_account_limits.trade_budget(sync.snapshot(),None)
+    except Exception:
+        return 0.0
     is_50k = profile.get('plan') in ('builder50', 'rapid_eod50')
     ceiling = 250.0 if is_50k else 500.0
     key = 'AB_DIRECTIONAL_RISK_USD_50K' if is_50k else 'AB_DIRECTIONAL_RISK_USD_100K'
@@ -845,6 +883,8 @@ def _dispatch_continuation_live(order):
         guardrails.note(x, 'shadow', policy_block)
         return dict(base, state='SHADOW', reason=policy_block)
     v3_block = ab_v3_live.entry_blocker(order)
+    if order.get('_directional_ai_review') is not None:
+        x['_directional_ai_review'] = order['_directional_ai_review']
     if v3_block:
         guardrails.note(x, 'blocked', v3_block)
         return dict(base, state='BLOCKED', reason=v3_block)
@@ -1004,6 +1044,15 @@ def _process_new(now_ms=None, gap_min=None):
             if c not in cats: cats.append(c)
         merged=' + '.join(cats) + ('+DIB' if live_emit.grade(rep)=='B' else '')
         repx=dict(rep); repx['cat']=merged
+        # Freeze scanner quality before applying the existing entry offset.
+        # The exact Q1 review validates this causal source separately from final prices.
+        try:
+            if repx.get('_ab_quality') is None:
+                if repx.get('signal_close') is None:
+                    repx['signal_close'] = _signal_bar_close(repx)
+                ab_quality.attach(repx)
+        except Exception as _aqe:
+            print('[ab-quality] classification error', _aqe, flush=True)
         try:      # v27.4 ENTRY_OFFSET_PTS (default 0=off): quote the resting limit N pts SHALLOWER
                   # (toward market) than the detector level. Rationale: a real limit fills on trade-
                   # THROUGH, so resting 1pt shallower converts a touch of the detector level into a
@@ -1011,9 +1060,8 @@ def _process_new(now_ms=None, gap_min=None):
                   # years, plateau-stable 0.5-1.5pt. Applied BEFORE alert/exec/book/shadow so every
                   # witness sees the same level. SL stays the detector's (widening tested: adds nothing).
             _eo = float(os.environ.get('ENTRY_OFFSET_PTS', '0') or 0)
-            if _eo:
-                _es = 1 if repx.get('dir') == 'LONG' else -1
-                repx['entry'] = round(float(repx['entry']) + _es * _eo, 2)
+            import ab_q1_review
+            ab_q1_review.apply_entry_offset(repx, _eo)
         except Exception as _eoe: print('entry_offset err', _eoe, flush=True)
         # DOL is a final classification of this one canonical A/B order. In
         # LIVE it changes only the label and target to fixed +2R before Guard;
@@ -1023,15 +1071,16 @@ def _process_new(now_ms=None, gap_min=None):
         except Exception as _dre:
             repx['_dol_state'] = 'DOL_STATE_UNAVAILABLE'
             print('[dol-reversal-live] classification error', _dre, flush=True)
-        # Forward-observation label only. It is deliberately attached after the
-        # canonical setup exists and is never read by Guard or the executor.
-        try:
-            if repx.get('_ab_quality') is None:
-                if repx.get('signal_close') is None:
-                    repx['signal_close'] = _signal_bar_close(repx)
-                ab_quality.attach(repx)
-        except Exception as _aqe:
-            print('[ab-quality] classification error', _aqe, flush=True)
+        if execution_policy.signal_family(repx) == 'A/B':
+            # Opt-in exact Q1 review on the existing shared worker. This does
+            # not change routing or submit anything from the detector.
+            import ab_q1_review
+            repx['_ab_q1_review'] = ab_q1_review.queue_signal(repx, live_emit.key(repx), ab_ai_context.INSTANCE)
+            import ab_q1_execution
+            if not (_rskip and _rcolor == 'red'):
+                ab_q1_execution.observe(repx, live_emit.key(repx), ab_ai_context.INSTANCE)
+            repx['_ab_ai_context'] = ab_ai_context.annotate(repx, live_emit.key(repx))
+            ab_position_manager.plan_signal(repx, repx['_ab_ai_context'], _time.time())
         # The human-facing alert is built before the floor-aware group is
         # prepared. Stamp the maximum equal sibling allocation now so it never
         # displays the obsolete $500/0.5% deep-leg sizing. The executor may
@@ -1065,7 +1114,8 @@ def _process_new(now_ms=None, gap_min=None):
             txt += f"\n🔗 Konfluencja {len(members)}× ({' + '.join(cats)}) — jeden trade, nie {len(members)} osobne"
         if PUBLIC_URL: txt += '  📊 ' + PUBLIC_URL.rstrip('/') + '/chart?key=' + live_emit.key(rep).replace('|','%7C').replace(' ','%20').replace(':','%3A')
         if fl: txt += '  ⚠ ' + ', '.join(fl)
-        _policy_shadow = execution_policy.shadow_family(execution_policy.signal_family(repx))
+        _policy_shadow = (execution_policy.shadow_family(execution_policy.signal_family(repx))
+                          or execution_policy.mode() == 'DIRECTIONAL_Q1_ONLY')  # Q1 has its own exact-review dispatch; legacy A/B stays shadow.
         if not _policy_shadow and _rskip and _rcolor=='red':  # live regime gate; retain shadow observations
             print('CHOP-SKIP', txt, flush=True); _save_db(repx, txt+' [CHOP-SKIP]', 'chop-skip')
             for kk in allkeys: sentn.add(kk)
@@ -1082,7 +1132,7 @@ def _process_new(now_ms=None, gap_min=None):
             for item in _book_items:
                 guardrails.note(item, 'shadow', 'shadow_strategy:' + execution_policy.mode())
             code = 'shadow'
-        elif os.environ.get('EXEC_WEBHOOK') or os.environ.get('EXEC_FX') == '1':
+        elif builder_crosstrade.selected() or os.environ.get('EXEC_WEBHOOK') or os.environ.get('EXEC_FX') == '1':
             _QUIET = ('duplicate', 'monday_skip', 'monday_prem')
             _TG_BLOCKED = os.environ.get('TG_BLOCKED', '0') == '1'
             repx['_alert_txt'] = txt
@@ -1899,7 +1949,7 @@ def _heartbeat_loop():
                 except Exception: pass
             try: guardrails.beat(_feed_age_min(), _market_open_now())   # v26: per-cycle liveness for /guard/health
             except Exception: pass
-            try: guardrails.news_calendar_check(_cal_age_h(), _market_open_now())
+            try: guardrails.news_calendar_check(_cal_age_h(), _market_open_now(), calendar_info=_cal)
             except Exception as e: print('[heartbeat] news calendar check err', e, flush=True)
             try:                                                        # holiday early-close -> move flatten + entry cutoff up
                 import cme_calendar as _cmec
@@ -1972,19 +2022,100 @@ def _continuation_live_status():
     """Read-only status/decision ledger; secrets and webhook URLs are never exposed."""
     return jsonify(status=continuation_live.status(), decisions=continuation_live.rows(200))
 
+@app.route('/execution/quotes')
+def _execution_quotes():
+    """Read-only last observation. Does not fetch, arm or authorize an order."""
+    from directional_market_data import QuoteClient
+    return jsonify(monitor_enabled=os.environ.get('DIRECTIONAL_QUOTE_MONITOR_ENABLED')=='true',
+                   latest=QuoteClient().latest(), cached_status_only=True)
+
+@app.route('/execution/account-risk')
+def execution_account_risk_status():
+    import directional_account_reconciliation
+    return jsonify(directional_account_reconciliation.state())
+
+
+@app.route('/execution/readiness')
+def _execution_readiness():
+    """Read-only release/gate/timing evidence. No order or activation operation."""
+    import execution_trace
+    import directional_management_status
+    execution = execution_policy.status()
+    return jsonify(
+        verdict='NOT_READY' if not execution['revalidation']['ready'] else 'REQUIRES_FULL_READINESS_REVIEW',
+        commit=os.environ.get('RAILWAY_GIT_COMMIT_SHA'),
+        deployment=os.environ.get('RAILWAY_DEPLOYMENT_ID'),
+        execution=execution,
+        configuration_files=__import__('execution_validation').configuration_files(),
+        position_manager=directional_management_status.status(builder_crosstrade._TRANSPORT),
+        traces=execution_trace.recent(),
+        note='ALLOW and configured switches are not proof of broker execution or live readiness.')
+
+@app.route('/execution/manager')
+def _execution_manager():
+    """Current persisted broker observations. No fetching or management writes."""
+    import directional_management_status
+    return jsonify(directional_management_status.status(builder_crosstrade._TRANSPORT))
+
 @app.route('/continuation/live/dashboard')
 def _continuation_live_dashboard():
     """Human-readable account dispatch table with explicit strategy classes."""
     from flask import Response
     return Response(r'''<!doctype html><meta charset="utf-8"><title>Continuation LIVE</title>
 <style>*{box-sizing:border-box}body{margin:0;padding:18px;background:#0b0e14;color:#e6e9ef;font:13px system-ui}.cards{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}.card{background:#111827;border:1px solid #263248;border-radius:9px;padding:10px 14px;min-width:145px}.mut{color:#94a3b8}.ok{color:#4ade80}.bad{color:#f87171}.wrap{overflow:auto;border:1px solid #263248;border-radius:10px}table{border-collapse:collapse;width:100%;font:12px ui-monospace,monospace}th,td{padding:8px 9px;border-bottom:1px solid #202b40;text-align:left;white-space:nowrap}th{color:#94a3b8;background:#111827;position:sticky;top:0}</style>
-<h2>Continuation + A/B Directional · LIVE dispatch</h2><div class="mut">A/B Directional ma osobną klasę FIXED 2R i osobne przełączniki LONG/SHORT. Każdy wariant przechodzi przez ten sam account-local Guard.</div><div id="cards" class="cards"></div><div class="wrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
+<h2>Directional + A/B Q1 · execution decisions</h2><div class="mut">A/B Directional ma osobną klasę FIXED 2R i osobne przełączniki LONG/SHORT. Każdy wariant przechodzi przez ten sam account-local Guard.</div><div id="cards" class="cards"></div><div class="wrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
 <script>const C=['activation_ms','classification','setup_class','strategy','direction','state','guard_reason','account_label','quantity','route_id','order_id'];const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));function load(){fetch('/continuation/live',{cache:'no-store'}).then(r=>r.json()).then(x=>{const s=x.status||{},d=x.decisions||[];cards.innerHTML=[['Continuation LONG',s.long_enabled],['Continuation SHORT',s.short_enabled],['A/B Dir LONG',s.ab_directional_long_enabled],['A/B Dir SHORT',s.ab_directional_short_enabled],['Dispatcher',s.dispatcher_ready],['Armed after',s.armed_after_ms],['Counts',JSON.stringify(s.counts||{})]].map(v=>'<div class="card"><b>'+esc(v[0])+'</b><br><span class="'+(v[1]===false?'bad':'ok')+'">'+esc(v[1])+'</span></div>').join('');head.innerHTML=C.map(k=>'<th>'+esc(k)+'</th>').join('');body.innerHTML=d.map(r=>'<tr>'+C.map(k=>'<td>'+esc(k==='activation_ms'&&r[k]?new Date(r[k]).toISOString():r[k])+'</td>').join('')+'</tr>').join('')||'<tr><td colspan="11" class="mut">Brak nowych decyzji LIVE. Pierwszy skan tylko uzbraja adapter i nie wysyła historii.</td></tr>'}).catch(e=>{body.innerHTML='<tr><td class="bad">'+esc(e)+'</td></tr>'})}load();setInterval(load,15000)</script>''',mimetype='text/html')
 
 if HEARTBEAT:
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     print(f'[heartbeat] on — co {HEARTBEAT_EVERY:.0f}s, stale po {STALE_MIN:.0f} min (godziny rynkowe)', flush=True)
 
+# Existing market context moved from Tanja; no extra AI or broker workers.
+if os.environ.get("MARKET_CONTEXT_ENABLED", "false") == "true":
+    import local_market_context
+    local_market_context.register(app)
+
+# Advisory context owns its own bounded worker, independent of order dispatch.
+ab_ai_context.register(app)
+import ab_q1_execution
+def _dispatch_q1_live(order):
+    return ab_q1_execution.dispatch(order, budget_builder=_directional_live_budget,
+        feed_age=_feed_age_min, market_open=_market_open_now, news_flags=flags_for, calendar_age=_cal_age_h)
+def _resume_all_reviews():
+    continuation_live.resume_reviews()
+    ab_q1_execution.resume(_dispatch_q1_live, ab_ai_context.INSTANCE)
+ab_ai_context.SETUP_COMPLETE_CALLBACK = _resume_all_reviews
+continuation_shadow.register_scan_listener(lambda *_: ab_q1_execution.resume(_dispatch_q1_live, ab_ai_context.INSTANCE))
+import execution_validation
+from directional_risk_revalidation import RiskValidator
+from directional_market_data import MarketSource, start_monitor
+from directional_thesis import ThesisValidator
+execution_validation.register_source('market', MarketSource(market_open=_market_open_now))
+start_monitor()
+execution_validation.register_source('thesis', ThesisValidator())
+execution_validation.register_source('risk', RiskValidator(
+    signal_builder=_continuation_live_signal, budget_builder=_directional_live_budget,
+    feed_age=_feed_age_min, market_open=_market_open_now,
+    news_flags=flags_for, calendar_age=_cal_age_h))
+from directional_pending import PendingValidator
+execution_validation.register_source('pending', PendingValidator(
+    signal_builder=_continuation_live_signal,budget_builder=_directional_live_budget,feed_age=_feed_age_min,market_open=_market_open_now,
+    news_flags=flags_for,calendar_age=_cal_age_h))
+ab_ai_context.start()
+
+# Independent ICT review; separate default-off submission permission.
+import ict_shadow_cloud
+import ict_execution
+ict_execution.configure(budget_builder=_directional_live_budget, feed_age=_feed_age_min,
+    market_open=_market_open_now, news_flags=flags_for, calendar_age=_cal_age_h)
+try:
+    ict_shadow_cloud.register(app)
+except Exception as exc:
+    print("[ict-shadow] startup blocked:", type(exc).__name__, flush=True)
+
+# Railway-local end-of-day backup; independent of trading and AI workers.
+import daily_backup
+daily_backup.start(os.environ.get('DATA_DIR', '/data/builder50'))
+
 if __name__=='__main__':
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT','8000')))
-

@@ -15,6 +15,8 @@ import sqlite3
 import threading
 import builder_broker_sync
 import builder_crosstrade
+import directional_ai_review
+import execution_safety
 import time
 
 import pandas as pd
@@ -253,7 +255,7 @@ def prepare(order, claim=False):
     if order.get("strategy") != "AB_DIRECTIONAL" or mode() == "OFF": return
     source = _payload(order)
     snap = source.get("v3_snapshot")
-    value = dict(order_id=order["order_id"], direction=order["direction"],
+    value = dict(order_id=order["order_id"], strategy="AB_DIRECTIONAL", direction=order["direction"],
                  activation_ms=int(order["activation_ms"]), expiry_ms=int(order["expiry_ms"]),
                  entry_price=float(order["entry_price"]), stop_price=float(order["stop_price"]),
                  target_price=float(order["target_price"]), risk_points=float(order["risk_points"]),
@@ -264,6 +266,9 @@ def prepare(order, claim=False):
     value['baseline_target_price'] = value['target_price']
     value['target_price'] = entry_target(order)
     value['runner_enabled'] = value['target_price'] != value['baseline_target_price']
+    value['ai_review'] = order.get('_directional_ai_review')
+    for key in ('recovery_version','parent_opportunity_id','recovery_plan_id'):
+        if key in order:value[key]=order[key]
     with connect() as c:
         if claim and mode() == 'LIVE':
             c.execute('BEGIN IMMEDIATE')
@@ -271,6 +276,9 @@ def prepare(order, claim=False):
                 raise ValueError('exclusive route already owned')
         c.execute("INSERT OR IGNORE INTO orders VALUES(?,?,?,?,?)",
                   (order["order_id"],"PREPARED",dump(value),None,now_ms()))
+    if not order.get('recovery_version'):
+        import directional_recovery_runtime
+        directional_recovery_runtime.register_prepared(value, source)
 
 
 def record_quantity(order_id, quantity):
@@ -289,7 +297,7 @@ def record_dispatch(order, result):
 
 
 
-def broker_event(body, current=None):
+def broker_event(body, current=None, *, native_verified=False):
     """Trusted bridge protocol: full position snapshots, not a TP receipt.
 
     Snapshots assert sole ownership of this route/contract and order attribution.
@@ -339,7 +347,7 @@ def broker_event(body, current=None):
                 if qty != body["quantity"] or qty <= 0: raise ValueError("invalid quantity")
                 fill = int(body["fill_ms"])
                 avg = float(body["entry_price"])
-                if not math.isfinite(avg) or not order["activation_ms"] <= fill <= at or fill >= order["expiry_ms"]:
+                if not math.isfinite(avg) or not order["activation_ms"] <= fill <= at or (fill >= order["expiry_ms"] and not native_verified):
                     raise ValueError("invalid fill timestamp/price")
                 if not body.get("position_id") or body.get("direction") != order["direction"]:
                     raise ValueError("position identity/direction mismatch")
@@ -348,10 +356,22 @@ def broker_event(body, current=None):
                 if not previous.get("assumed") and previous.get("fill_ms") and (previous["fill_ms"] != fill or previous["entry_price"] != avg):
                     raise ValueError("fill changed")
                 other = c.execute("SELECT COUNT(*) FROM orders WHERE order_id<>? AND state IN ('ASSUMED_OPEN','BROKER_CONFIRMED_OPEN','GUARD_EXIT_PENDING','OPEN','EXIT_PENDING','EXIT_UNKNOWN','OWNERSHIP_MISMATCH')", (oid,)).fetchone()[0]
+                fill_sign = 1 if order['direction'] == 'LONG' else -1
+                fill_compatible = (avg == order['entry_price'] or
+                    ((native_verified or order.get('lifecycle') == 'AB_NATIVE_MANAGED_V1')
+                     and fill_sign * (avg - order['entry_price']) <= 0
+                     and fill_sign * (avg - order['stop_price']) > 0))
                 compatible = (body.get("exclusive") is True and not other and qty == order.get("quantity")
-                    and avg == order["entry_price"] and body.get("stop_price") == order["stop_price"]
+                    and fill_compatible and body.get("stop_price") == order["stop_price"]
                     and body.get("target_price") == order["target_price"])
-                state = row["state"] if row["state"] in {"EXIT_PENDING", "EXIT_UNKNOWN", "EXIT_REJECTED", "GUARD_EXIT_PENDING"} else ("BROKER_CONFIRMED_OPEN" if order.get("lifecycle")==position_manager.LIFECYCLE else "OPEN") if compatible else "OWNERSHIP_MISMATCH"
+                if native_verified:
+                    body=dict(body,late_fill=fill>=order['expiry_ms'],
+                              actual_risk_points=fill_sign*(avg-order['stop_price']),
+                              actual_reward_points=fill_sign*(order['target_price']-avg),
+                              actual_stop_risk_usd=fill_sign*(avg-order['stop_price'])*qty*2,
+                              actual_gross_rr=(fill_sign*(order['target_price']-avg)/(fill_sign*(avg-order['stop_price']))) if fill_sign*(avg-order['stop_price'])>0 else None,
+                              approved_limit=order['entry_price'])
+                state = row["state"] if row["state"] in {"EXIT_PENDING", "EXIT_UNKNOWN", "EXIT_REJECTED", "GUARD_EXIT_PENDING"} else ("BROKER_CONFIRMED_OPEN" if order.get("lifecycle") in (position_manager.LIFECYCLE, "AB_NATIVE_MANAGED_V1") else "OPEN") if compatible else "OWNERSHIP_MISMATCH"
             else:
                 if int(body.get("quantity", -1)) != 0: raise ValueError("terminal event needs quantity zero")
                 if kind == "CANCELLED" and previous.get("position_id"): raise ValueError("filled order cannot be cancelled")
@@ -408,10 +428,115 @@ def broker_event(body, current=None):
     return dict(accepted=True)
 
 
+def native_fixed_bracket():
+    return builder_crosstrade.selected() and not runner_enabled() and exit_mode()=='shadow'
+
+
+def broker_quantity_scope(proof, quantity=None):
+    """Validate evidence separately from account capacity; check actual qty at entry."""
+    cap=proof.get('max_quantity',1)
+    if type(cap) is not int or not 1<=cap<=40:return False
+    if cap>1 and (proof.get('quantity_scope_verified') is not True
+                  or not proof.get('quantity_scope_reference')
+                  or type(proof.get('observed_protected_quantity')) is not int
+                  or proof['observed_protected_quantity']<cap):return False
+    try:maximum=int(os.environ.get('EXEC_MAX_QTY','0'))
+    except (ValueError,TypeError):return False
+    if not 1<=maximum<=40:return False
+    if quantity is None:return True  # Static readiness cannot know the future SL-sized qty.
+    return type(quantity) is int and 0<quantity<=min(cap,maximum)
+
+
+def native_order_quantity_blocker(order, parameters):
+    """Order-time evidence scope; an account's 40-MNQ ceiling is not the order qty."""
+    proof=parameters.get('broker_workflow_verification',{})
+    if proof.get('evidence_kind') not in ('ACCOUNT_HISTORY_CONTROLLED_PILOT','ACCOUNT_BROKER_HISTORY'):
+        return None  # Existing provider-paper verification has its own acceptance contract.
+    if type(order.get('quantity')) is not int or not broker_quantity_scope(proof, order['quantity']):
+        return 'native_order_quantity_scope_unverified'
+    return None
+
+
+def native_bracket_readiness(parameters=None):
+    """Fixed native protection requires broker evidence, not M3/runner parity.
+
+    This is an evidence requirement in the existing approved execution policy,
+    not an arming flag. Unit simulations cannot satisfy production acceptance.
+    """
+    import execution_validation
+    try:
+        p=execution_validation.policy() if parameters is None else parameters
+        proof=p.get('broker_workflow_verification',{})
+        if p.get('strategy') == 'ICT_AI' and ('ICT_AI' not in proof.get('execution_strategies', []) or not proof.get('ict_operator_acceptance_reference')):
+            return 'native_bracket_ict_scope_unverified'
+        if p.get('strategy') != 'ICT_AI' and os.environ.get('EXEC_STRATEGY_POLICY') == 'DIRECTIONAL_Q1_ONLY' and set(proof.get('execution_strategies', [])) != {'AB_DIRECTIONAL', 'A/B:Q1'}:
+            return 'native_bracket_shared_strategy_scope_unverified'
+        if proof.get('evidence_kind') == 'ACCOUNT_HISTORY_CONTROLLED_PILOT':
+            # Explicit operator acceptance of a one-contract pilot, NOT a
+            # claim that mocked restart/late-fill recovery was broker-verified.
+            # Per-fill native SL/TP/OCO reconciliation remains unchanged.
+            import directional_resting_limit
+            identity=[os.environ.get(k,'') for k in ('BUILDER_BROKER_ACCOUNT_ID',
+                'BUILDER_BROKER_ACCOUNT_NAME','BUILDER_BROKER_ENVIRONMENT')]
+            binding=hashlib.sha256(builder_broker_sync.encode(identity).encode()).hexdigest()
+            ids=proof.get('broker_order_ids')
+            if (p.get('execution_model') != directional_resting_limit.MODEL
+                    or not all(identity) or p.get('account_binding') != binding
+                    or proof.get('account_binding') != binding or proof.get('contract') != contract()
+                    or proof.get('provider') != 'CrossTrade' or proof.get('surface') != 'tradovate'
+                    or proof.get('historical_native_oso_oco_verified') is not True
+                    or proof.get('current_directional_broker_run_verified') is not False
+                    or proof.get('recovery_evidence_kind') != 'DETERMINISTIC_TESTS_NOT_PROVIDER_VERIFIED'
+                    or not proof.get('recovery_evidence_reference') or not proof.get('historical_evidence_reference')
+                    or not proof.get('operator_pilot_acceptance_reference')
+                    or not isinstance(ids,list) or len(ids)<3
+                    or any(type(i) is not int or i<=0 for i in ids) or len(set(ids))!=len(ids)
+                    or not broker_quantity_scope(proof)
+                    or os.environ.get('EXEC_STRATEGY_POLICY') not in ('V3_ONLY','DIRECTIONAL_Q1_ONLY')
+                    or os.environ.get('AB_ENTRY_ARMED','0') != '0'
+                    or os.environ.get('AB_MANAGER_MODE','shadow').lower() != 'shadow'
+                    or os.environ.get('V3_EXIT_MODE','shadow').lower() != 'shadow'
+                    or os.environ.get('V3_EXIT_REAL_EXECUTION','false').lower() != 'false'
+                    or os.environ.get('V3_RUNNER_ENABLED','false').lower() != 'false'):
+                return 'native_bracket_controlled_pilot_scope_unverified'
+            return None
+        if (proof.get('verified') is not True or proof.get('simulator_only') is not False
+                or proof.get('provider')!='CrossTrade' or proof.get('surface')!='tradovate'
+                or proof.get('contract')!=contract()
+                or not all(proof.get(k) is True for k in ('native_oso_oco','partial_fill_repair','restart_recovery','net_accounting'))):
+            return 'native_bracket_broker_verification_missing'
+        kind=proof.get('evidence_kind')
+        if kind=='ACCOUNT_BROKER_HISTORY':
+            # User-authorized MFFU pilot: a separate demo account is not a
+            # prerequisite. History must refer to this exact broker account;
+            # it does not automatically certify recovery or protection.
+            identity=[os.environ.get(k,'') for k in ('BUILDER_BROKER_ACCOUNT_ID',
+                'BUILDER_BROKER_ACCOUNT_NAME','BUILDER_BROKER_ENVIRONMENT')]
+            binding=hashlib.sha256(builder_broker_sync.encode(identity).encode()).hexdigest()
+            ids=proof.get('broker_order_ids')
+            if (not all(identity) or proof.get('account_binding')!=binding
+                    or not proof.get('evidence_reference')
+                    or not isinstance(ids,list) or len(ids)<3
+                    or any(type(i) is not int or i<=0 for i in ids) or len(set(ids))!=len(ids)
+                    or not broker_quantity_scope(proof)):
+                return 'native_bracket_history_scope_unverified'
+        elif kind in (None,'PROVIDER_PAPER'):
+            # Preserve the existing proof format for already validated users.
+            if not proof.get('paper_evidence_reference'):
+                return 'native_bracket_broker_verification_missing'
+        else:
+            return 'native_bracket_evidence_kind_unsupported'
+    except Exception:return 'native_bracket_execution_policy_unavailable'
+    return None
+
+
 def entry_blocker(order):
     """Guarded exclusive route; assumed fills do not require broker snapshots."""
     if mode() != "LIVE": return None
     if order.get("strategy") != "AB_DIRECTIONAL": return "v3_exclusive_route_other_strategy"
+    ai_reason, review = directional_ai_review.check(order.get('direction'), order['order_id'] + ':entry')
+    order['_directional_ai_review'] = review
+    if ai_reason: return ai_reason
     native_reason = builder_crosstrade.entry_blocker()
     if native_reason: return native_reason
     blockers = setting_blockers()
@@ -427,10 +552,14 @@ def entry_blocker(order):
             return "v3:runner_requires_legacy_exit_disabled"
         try: entry_target(order)
         except (ValueError,KeyError,TypeError): return "v3:runner_entry_geometry_invalid"
-    try:
-        position_manager.check_models()
-    except Exception:
-        return 'v3:boundary_models_unavailable'
+    if native_fixed_bracket():
+        reason=native_bracket_readiness()
+        if reason:return 'v3:'+reason
+    else:
+        try:
+            position_manager.check_models()
+        except Exception:
+            return 'v3:boundary_models_unavailable'
     source = _payload(order)
     snap = source.get("v3_snapshot") or {}
     if not all(policy.finite(snap.get(k)) for k in ("source_level", "fvg_edge")): return "v3:snapshot_missing"
@@ -448,9 +577,17 @@ def prepared_entry_blocker(signal):
     if mode() != 'LIVE': return None
     if not signal.get('_v3_directional') or not signal.get('_continuation_order_id'):
         return 'v3_exclusive_route_other_strategy'
-    blockers=exit_blockers()
-    if blockers: return 'v3:'+blockers[0]
-    if not frozen_parity_ok(): return 'v3:historical_parity_failed'
+    ai_reason, review = directional_ai_review.check(signal.get('dir'), signal['_continuation_order_id'] + ':dispatch')
+    signal['_directional_ai_review'] = review
+    if ai_reason: return ai_reason
+    if native_fixed_bracket():
+        blockers=setting_blockers()
+        reason=native_bracket_readiness()
+        if reason:blockers.append(reason)
+    else:
+        blockers=exit_blockers()
+        if not frozen_parity_ok():return 'v3:historical_parity_failed'
+    if blockers:return 'v3:'+blockers[0]
     broker_reason=builder_broker_sync.entry_blocker(refresh=True)
     if broker_reason: return broker_reason
     oid=signal['_continuation_order_id'];current=now_ms()
@@ -530,6 +667,8 @@ def monitor_frozen():
     with connect() as c:
         rows = c.execute("SELECT o.*,e.status AS exit_status FROM orders o LEFT JOIN exit_trades e ON e.trade_id=o.order_id WHERE o.state='OPEN'").fetchall()
         for row in rows:
+            if json.loads(row["order_json"]).get("strategy") == "A/B":
+                continue  # A/B native brackets are never managed by the Directional model.
             oid = row["order_id"]
             if row["exit_status"] is None:
                 c.execute("INSERT OR IGNORE INTO exit_trades(trade_id,exit_mode,status,updated_ms) VALUES(?,?,?,?)",
@@ -645,6 +784,8 @@ def signal_runner_exits():
 
 
 def _send_broker_exit(payload):
+    if not execution_safety.writes_enabled():
+        raise ValueError('live_execution_disabled')
     if builder_crosstrade.selected(): return builder_crosstrade.exit_payload(payload)
     if builder_crosstrade.provider() == "invalid": raise ValueError("invalid_order_provider")
     import requests
@@ -838,6 +979,8 @@ def _tick():
         while _TICK_PENDING.is_set():
             _TICK_PENDING.clear()
             try:
+                import ab_position_manager
+                ab_position_manager.monitor()
                 position_manager.monitor()
                 monitor()
                 monitor_runner()

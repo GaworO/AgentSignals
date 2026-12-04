@@ -144,7 +144,11 @@ def account_profile():
             warnings.append('DD_FLOOR must be the verified current Builder floor within 48000..50100')
         if risk > 500.0 + 0.01:
             warnings.append('SETUP_GROUP_RISK_USD %.0f exceeds the reviewed $500 Builder budget' % risk)
-        if leg_cap * 2 > 40:
+        # V3_ONLY excludes A/B sibling orders at the routing boundary. Keep
+        # the actual single-order cap check; do not invent a second live leg.
+        if leg_cap > 40:
+            warnings.append('EXEC_MAX_QTY exceeds Builder limit 40 MNQ')
+        elif execution_policy.mode() != 'DIRECTIONAL_Q1_ONLY' and not execution_policy.shadow_family('A/B') and leg_cap * 2 > 40:
             warnings.append('two A/B sibling legs could exceed Builder limit 40 MNQ')
         started_on = _env('ACCOUNT_STARTED_ON', '').strip()
         try:
@@ -178,6 +182,10 @@ def account_profile():
                      daily_soft_pause=None, max_micros=60, consistency='50% during evaluation',
                      min_trading_days=2, inactivity_days=_envi('INACTIVITY_DAYS', 0))
     return dict(plan=plan, label=label, phase=phase, rules=rules,
+                execution_label=('Directional LIMIT / structural SL / 2R; A/B shadow'
+                    if execution_policy.mode()=='V3_ONLY' else 'Directional + A/B Q1 · exact AI · single native bracket'
+                    if execution_policy.mode()=='DIRECTIONAL_Q1_ONLY' else 'all strategies shadow'
+                    if execution_policy.mode()=='SHADOW_ALL' else 'resting-limit A/B + Shallow'),
                 configured_group_risk=round(risk, 2), per_leg_contract_cap=leg_cap,
                 internal_day_loss_usd=_envf('DAY_LOSS_USD', 1000.0),
                 internal_day_loss_n=_envi('DAY_LOSS_N', 2),
@@ -495,6 +503,8 @@ def flatten_all(reason):
     TradersPost for EXEC_TICKER. Fired on loss/DD latches and by the EOD flatten. Never raises.
     Off with GUARD_FLATTEN=0."""
     try:
+        import execution_safety
+        if not execution_safety.writes_enabled(): return False
         if _env('GUARD_FLATTEN', '1') != '1': return False
         if builder_crosstrade.selected():
             return builder_crosstrade.request_flatten(str(reason))
@@ -599,6 +609,9 @@ def finish_sibling_batch(group_id, status='sent'):
 
 
 def _relay_action(action):
+    import execution_safety
+    if not execution_safety.writes_enabled():
+        return dict(action=action,ok=False,status=None,error='live_execution_disabled')
     if builder_crosstrade.selected(): return builder_crosstrade.relay(action)
     if builder_crosstrade.provider() == 'invalid': return dict(ok=False,error='invalid_order_provider')
     url = os.environ.get('EXEC_WEBHOOK', '')
@@ -685,6 +698,8 @@ def sweep_orphans():
 
 def flatten_cancel_only():
     """Cancel resting orders only (no exit) — used by the orphan sweep."""
+    import execution_safety
+    if not execution_safety.writes_enabled(): return False
     try:
         if builder_crosstrade.selected(): return builder_crosstrade.relay('cancel').get('ok',False)
         if builder_crosstrade.provider() == 'invalid': return False
@@ -1150,8 +1165,8 @@ def inactivity_status(rows=None, now=None):
     """Conservative 7-calendar-day activity tracker based on confirmed fills.
 
     A submitted resting order is not counted as a trade.  Broker-reconciled rows
-    are preferred; otherwise a resolved shadow fill is labelled as model-confirmed.
-    ACCOUNT_STARTED_ON supplies the anchor before the first confirmed fill.
+    are preferred on legacy routes. AB_ONLY uses broker-confirmed outcomes and
+    never treats incomplete local history as proof of account inactivity.
     """
     profile = account_profile()
     limit = max(0, _envi('INACTIVITY_DAYS', profile['rules'].get('inactivity_days') or 0))
@@ -1164,15 +1179,32 @@ def inactivity_status(rows=None, now=None):
     rows = list(rows or [])
     confirmed = [r for r in rows if r.get('decision') == 'sent'
                  and r.get('outcome') in ('win', 'loss', 'timeout')]
+    native_ab = (execution_policy.mode() == 'AB_ONLY' or
+                 execution_policy.mode() in ('V3_ONLY','DIRECTIONAL_Q1_ONLY') and builder_crosstrade.selected())
+    if native_ab:
+        # A shadow/model outcome is not account activity. This local ledger
+        # also cannot prove the absence of trades made elsewhere on the account.
+        confirmed = [r for r in confirmed if r.get('reconciled') or
+                     (r.get('broker_reconciled') and r.get('outcome_source') == 'crosstrade_owned_fills')]
     dated = []
     for row in confirmed:
         raw = str(row.get('date') or str(row.get('et') or '')[:10])
         try: dated.append((dt.date.fromisoformat(raw), row))
         except Exception: pass
+    if native_ab:
+        try:
+            fill=builder_broker_sync.instance().last_confirmed_fill()
+            if fill:dated.append((dt.date.fromisoformat(fill['date']),fill))
+        except Exception:pass  # Incomplete activity history remains unverified.
     if dated:
         anchor, last = max(dated, key=lambda item: item[0])
-        source = 'broker' if last.get('reconciled') else 'model-confirmed fill'
+        source = 'broker' if native_ab or last.get('reconciled') else 'model-confirmed fill'
     else:
+        if native_ab:
+            return dict(enabled=True, status='unverified', limit_days=limit,
+                        days_without_trade=None, days_left=None, last_trade_date=None,
+                        deadline=None, source='incomplete_broker_history',
+                        message='Brak pełnej historii aktywności brokerskiej. Lokalny dziennik nie potwierdza przekroczenia terminu.')
         raw = _env('ACCOUNT_STARTED_ON', '').strip()
         try: anchor = dt.date.fromisoformat(raw); last = None; source = 'account start'
         except Exception:
@@ -1183,6 +1215,11 @@ def inactivity_status(rows=None, now=None):
     days = max(0, (today - anchor).days)
     left = max(0, limit - days)
     deadline = anchor + dt.timedelta(days=limit)
+    if native_ab and days >= limit:
+        return dict(enabled=True, status='unverified', limit_days=limit,
+                    days_without_trade=None, days_left=None, last_trade_date=anchor.isoformat(),
+                    deadline=None, source='incomplete_broker_history',
+                    message='Ostatnie lokalne wykonanie jest starsze niż limit; niepełna historia nie potwierdza nieaktywności konta.')
     status = 'due' if days >= limit else ('critical' if days >= limit - 1
                                           else ('warn' if days >= limit - 2 else 'ok'))
     msg = ('activity deadline reached — verify the MFF account now' if status == 'due'
@@ -1401,14 +1438,36 @@ def _day_stats():
     return dict(sent=n_trades, losses=losses, net=net, openpos=openpos, loss_mode=loss_mode)
 
 # ---------- the gate ----------
-def guard_ok(x, feed_age_min=None, market_open=None, news_hard=None, cal_age_h=None):
+def _reserved_entry_blocker(x, reservation_id, state):
+    """Only the same, still-unsubmitted Directional batch may be rechecked."""
+    pg = _active_pending_group(state)
+    if reservation_id is None:
+        return 'group_pending' if pg else None
+    import ab_q1_execution
+    q1 = ab_q1_execution.is_order(x.get('_q1_order') or {})
+    import ict_execution
+    ict = ict_execution.is_order(x.get('_ict_order') or {})
+    expected = ('ict_ai_' if ict else 'ab_q1_' if q1 else 'ab_directional_') + str(x.get('_continuation_order_id') or '')
+    if (not pg or not x.get('_continuation_order_id') or (x.get('_v3_directional') is not True and not q1 and not ict)
+            or reservation_id != expected or pg.get('group_id') != expected
+            or pg.get('strats') != [x.get('_strat')] or pg.get('accepted') != []
+            or pg.get('planned_risk_usd') != x.get('_planned_group_risk_usd')):
+        return 'owned_unsubmitted_group_required'
+    return None
+
+
+def guard_ok(x, feed_age_min=None, market_open=None, news_hard=None, cal_age_h=None, *, reservation_id=None, _pending_owned=False):
     """(True,'ok') to allow staging, else (False,'<reason>'). FAIL-CLOSED on any error."""
     try:
         beat(feed_age_min, market_open)              # stamp liveness + last feed age for /guard/health
         s = _state()
         if _kill_active(s):                     return (False, 'killed:' + (s.get('kill_reason') or '?'))
-        broker_reason = builder_broker_sync.entry_blocker()
-        if broker_reason: return (False, broker_reason)
+        if reservation_id is not None:
+            reservation_reason = _reserved_entry_blocker(x, reservation_id, s)
+            if reservation_reason: return (False, reservation_reason)
+        broker_reason = (builder_broker_sync.entry_blocker(pending_order_id=x['_continuation_order_id'])
+                         if reservation_id is not None else builder_broker_sync.entry_blocker())
+        if broker_reason and not _pending_owned: return (False, broker_reason)
         if market_open is False:                return (False, 'market_closed')
         if stale_abort(feed_age_min):           return (False, 'stale_data')   # abort on old bars (non-latching, auto-resumes)
         if _env('NEWS_GUARD', '1') == '1':
@@ -1453,7 +1512,7 @@ def guard_ok(x, feed_age_min=None, market_open=None, news_hard=None, cal_age_h=N
         ep = eval_progress()                                          # eval over? stop trading it
         if ep['passed']:   _latch('target_hit_6pct', hard=True);  return (False, 'target_hit')
         if ep['breached']: _latch('dd_breached', hard=True);      return (False, 'dd_breached')
-        if is_duplicate(x):                     return (False, 'duplicate')   # one setup = one order (silent, no dup alert)
+        if not _pending_owned and is_duplicate(x): return (False, 'duplicate')   # one setup = one order (silent, no dup alert)
         if _env('GUARD_SKIP_DIB', '0') == '1' and 'DIB' in str(x.get('cat', '')):
             return (False, 'class_b_dib')   # class-B tier: excluded from the audited premium tier (T4);
                                             # went 0W/4L in the 2026 Feb-Jun forward sim. Opt-in gate.
@@ -1461,14 +1520,22 @@ def guard_ok(x, feed_age_min=None, market_open=None, news_hard=None, cal_age_h=N
         # default now matches the documented intent (green sessions = NYAM/NYPM/PM_AH):
         # PREM + NYL were auto-firing on the old 'LO,ASIA' default. Env still overrides.
         skip = [w.strip() for w in _env('SKIP_SESSIONS', 'LO,ASIA,PREM,NYL').split(',') if w.strip()]
-        if sess in skip:                        return (False, 'session:' + sess)   # London/Asia (+NYL) excluded by firing time
+        import ab_q1_execution
+        q1_order = x.get('_q1_order') or {}
+        if ab_q1_execution.is_order(q1_order):
+            # Q1's explicitly configured sessions differ from Directional's;
+            # retain every account-wide time cutoff / Monday / news rule.
+            session = ab_q1_execution.review.session_at(_now_ms()/1000, os.environ)
+            if not session or session['name'] != sess:return (False, 'q1_session:' + sess)
+        elif sess in skip:return (False, 'session:' + sess)
         mm = _env('MONDAY_MODE', 'nyam').lower()                              # nyam=Monday starts at NYAM (skip PREM) | skip | quarter | full
         if _wd(x) == 0:
             if mm == 'skip':                    return (False, 'monday_skip')
             if mm == 'nyam' and sess == 'PREM': return (False, 'monday_prem')  # keep Monday but ignore PREM — start at NYAM open
             if mm == 'quarter': x['_mon_quarter'] = True
 
-        if _active_pending_group(s):             return (False, 'group_pending')
+        reservation_reason = _reserved_entry_blocker(x, reservation_id, s)
+        if reservation_reason: return (False, reservation_reason)
         d = _day_stats()
         if d['openpos']:                        return (False, 'position_open')     # blocks OTHER setups; siblings share one batch
         pb = _peer_busy()                                                           # v27.2: one position across ALL
@@ -1554,7 +1621,7 @@ def note(x, decision, reason=''):
     """Record the gate decision into the /guard book. Call AFTER staging (decision='sent') or on block."""
     try:
         glog = _load(GLOG, [])
-        continuation_order_id = x.get('_continuation_order_id')
+        continuation_order_id = x.get('_ab_native_order_id') or x.get('_continuation_order_id')
         k = ('CONT_ORDER|' + str(continuation_order_id)) if continuation_order_id else _skey(x)
         gid = x.get('_setup_group_id')
         if decision == 'shadow':
@@ -1676,11 +1743,14 @@ def _state_writable():
     except Exception:
         return False
 
-def news_calendar_check(cal_age_h=None, market_open=None):
+def news_calendar_check(cal_age_h=None, market_open=None, calendar_info=None):
     """Persist calendar freshness and alert before the first blocked setup."""
     try:
         s = _state(); s['news_cal_checked_ms'] = _now_ms()
         s['news_cal_age_h'] = None if cal_age_h is None else round(float(cal_age_h), 2)
+        if calendar_info is not None:
+            s['news_cal_source'] = calendar_info.get('source')
+            s['news_cal_error'] = calendar_info.get('error')
         strict = _env('NEWS_GUARD', '1') == '1' and _env('NEWS_STRICT', '1') == '1'
         stale = strict and (cal_age_h is None or float(cal_age_h) > _envf('NEWS_MAX_AGE_H', 24))
         was = bool(s.get('news_cal_alerted'))
@@ -1717,6 +1787,11 @@ def health(feed_age_min=None, market_open=None):
         s = _state(); mode = exec_mode()
         webhook = _exec_ready()
         live = (mode == 'auto' and webhook)
+        directional=execution_policy.directional_health()
+        if directional is not None:
+            add('directional_execution','ok' if directional['ready'] else 'warn',
+                '; '.join(directional['blockers']) if not directional['ready'] else directional['note'])
+            live=live and directional['ready']
         stale_min = _envf('STALE_MIN', 20)
         fa = feed_age_min; fa_src = 'live'
         if fa is None: fa = s.get('feed_age_min'); fa_src = 'last-seen'
@@ -1733,6 +1808,16 @@ def health(feed_age_min=None, market_open=None):
             transport=builder_crosstrade.status()
             add('broker_order_transport','warn' if transport.get('entry_blocker') else 'ok',
                 transport.get('entry_blocker') or 'CrossTrade native IDs; broker fills and closure reconciliation')
+            post_trade=transport.get('post_trade')
+            if post_trade:
+                add('post_trade',post_trade['level'],post_trade['summary'])
+            if transport.get('operator_alerts'):
+                alerts=transport['operator_alerts']
+                accounting_only=all(a.get('reason')=='costs_pending' for a in alerts)
+                detail='; '.join(a['order_id']+': '+a['reason'] for a in alerts[:5])
+                if accounting_only:
+                    detail='Closed-trade costs/cash reconciliation unresolved; new entries blocked. '+detail
+                add('broker_accounting' if accounting_only else 'broker_recovery','critical',detail)
         if broker.get('enabled'):
             add('broker_account', 'ok' if broker.get('current') else 'critical',
                 ('CrossTrade current: %s positions, %s working orders' %
@@ -1743,7 +1828,7 @@ def health(feed_age_min=None, market_open=None):
             rows0 = [_actualize(g, sm0.get(g.get('key'), {})) for g in _load(GLOG, [])]
             ia = inactivity_status(rows0)
             if ia.get('enabled'):
-                lvl = 'warn' if ia.get('status') in ('critical', 'due', 'unknown') else 'ok'
+                lvl = 'info' if ia.get('status') == 'unverified' else 'warn' if ia.get('status') in ('critical', 'due', 'unknown') else 'ok'
                 add('inactivity', lvl, ia.get('message') or ia.get('status'))
             ls = _loss_streak_stats(rows0)
             if ls.get('limit'):
@@ -1786,11 +1871,13 @@ def health(feed_age_min=None, market_open=None):
         if _env('NEWS_GUARD', '1') == '1' and _env('NEWS_STRICT', '1') == '1':
             ca = s.get('news_cal_age_h')
             if ca is None:
-                add('news_cal', 'warn', 'calendar never verified — AUTO blocks until fetched')
+                add('news_cal', 'warn', 'calendar unavailable/unverified — AUTO blocks' +
+                    (' (' + str(s['news_cal_error']) + ')' if s.get('news_cal_error') else ''))
             elif float(ca) > _envf('NEWS_MAX_AGE_H', 24):
                 add('news_cal', 'warn', 'calendar %.1fh old — AUTO blocks' % float(ca))
             else:
-                add('news_cal', 'ok', 'fresh (%.1fh)' % float(ca))
+                add('news_cal', 'ok', 'fresh (%.1fh)' % float(ca) +
+                    (' · ' + str(s['news_cal_source']) if s.get('news_cal_source') else ''))
         else:
             add('news_cal', 'info', 'strict calendar guard disabled')
         # 5 equity sync honesty — the DD guard rides on this number
@@ -1829,7 +1916,7 @@ def health(feed_age_min=None, market_open=None):
         status = 'critical' if worst == 3 else ('warn' if worst == 2 else 'ok')
         if mode != 'auto': status = 'paused'
         bad = [c for c in checks if c['level'] in ('warn', 'critical')]
-        if status == 'ok' and live:   summary = 'AUTO live & healthy'
+        if status == 'ok' and live:   summary = 'AUTO path ready; individual order checks still apply'
         elif status == 'paused':      summary = 'AUTO is not the active mode (%s)' % mode
         else:                         summary = '; '.join('%s: %s' % (c['name'], c['detail']) for c in bad)[:260] or status
         out = dict(status=status, mode=mode, live=live, ts=_now_ms(), checks=checks, summary=summary)
@@ -2200,7 +2287,7 @@ td{padding:5px;border-bottom:1px solid #232322;font-variant-numeric:tabular-nums
 .fillp{height:100%;border-radius:5px;min-width:3px}
 .bn{padding:2px 9px;border-radius:10px;font-size:11px;font-weight:700}</style></head><body>
 <h1>Auto-Executor — <span id=account_name>Account</span> <span id=mode class=pill></span> <span id=kill class=pill></span> <span id=health class=pill></span></h1>
-<div class=sub><span id=account_sub></span> · resting-limit A/B + Shallow · fail-closed · MANUAL = review only / no broker orders · <span id=day></span> · <span class=g>sync real equity: /guard/sync?equity=NNNNN</span></div>
+<div class=sub><span id=account_sub></span> · <span id=strategy_sub></span> · fail-closed · MANUAL = review only / no broker orders · <span id=day></span> · <span class=g>sync real equity: /guard/sync?equity=NNNNN</span></div>
 <div id=healthbar class=sub style="margin:-6px 0 12px;font-weight:600"></div>
 <div id=rulebar class=rulebar></div>
 <div class=modebar>
@@ -2260,6 +2347,7 @@ async function load(){
  let p=d.profile||{},rules=p.rules||{},ia=d.inactivity||{},ts=d.trade_summary||{},ls=d.loss_streak||{};
  document.getElementById('account_name').textContent=p.label||'Account';
  document.getElementById('account_sub').textContent='MFF '+(p.label||'account')+' · '+(p.phase||'evaluation');
+ document.getElementById('strategy_sub').textContent=p.execution_label||'execution policy unavailable';
  let active=(p.active_sessions||[]).map(function(s){return s.code+' '+s.description;}).join(' · ')||'none configured';
  let warns=(p.config_warnings||[]);
  let ic=ia.status=='due'||ia.status=='critical'?'bad':ia.status=='warn'||ia.status=='unknown'?'warn':'good';

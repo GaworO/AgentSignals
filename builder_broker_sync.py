@@ -3,7 +3,6 @@
 Broker snapshots, executions and local order outcomes are separate evidence.
 Flat snapshots never fabricate a fill, a cancellation or realized trade P&L.
 """
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
@@ -13,10 +12,12 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+import fcntl
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, parse_qs
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from zoneinfo import ZoneInfo
+import broker_read_control
 
 _INSTANCE = None
 _LOCK = threading.Lock()
@@ -57,6 +58,10 @@ class AccountSync:
         self.poll_lock = threading.Lock()
         self.api = None
         self.thread = None
+        self.identity_day = None
+        self.reconciliation_cache = None
+        self.force_reconciliation = False
+        self.last_forced_snapshot_ms = None
         if self.enabled:
             if (config.get('ACCOUNT_PLAN') != 'builder50'
                     or config.get('BUILDER_BROKER_ACCOUNT_VERIFIED') != '1'
@@ -88,8 +93,18 @@ class AccountSync:
     def _read(self, path):
         # No configurable origin, redirects, arbitrary paths or HTTP mutations.
         prefix = '/accounts/' + quote(self.name, safe='')
-        if path not in ('/accounts', prefix, prefix+'/positions', prefix+'/orders', prefix+'/fills'):
+        history_read = False
+        if path.startswith('/fills/history?'):
+            query = parse_qs(path.split('?',1)[1], keep_blank_values=True)
+            history_read = (set(query) <= {'account','environment','limit','cursor'}
+                and query.get('account') == [self.name]
+                and query.get('environment') == [self.environment]
+                and query.get('limit') == ['1000']
+                and ('cursor' not in query or len(query['cursor']) == 1
+                     and 0 < len(query['cursor'][0]) <= 2048))
+        if not history_read and path not in ('/accounts', '/marginsnapshots', prefix, prefix+'/positions', prefix+'/orders', prefix+'/fills'):
             raise SyncError('BROKER_READ_ROUTE_NOT_ALLOWED')
+        broker_read_control.before(self,path)
         req = Request(BASE+path, method='GET', headers={
             'Authorization': 'Bearer '+self.token, 'Accept': 'application/json'})
         try:
@@ -97,10 +112,13 @@ class AccountSync:
                 raw = response.read(8_000_001)
                 if len(raw) > 8_000_000:
                     raise SyncError('BROKER_RESPONSE_TOO_LARGE')
-                return json.loads(raw)
+                result=json.loads(raw)
+                broker_read_control.succeeded(self,path)
+                return result
         except HTTPError as exc:
-            raise SyncError('BROKER_HTTP_'+str(exc.code)) from None
+            raise SyncError(broker_read_control.http_error(self,path,exc)) from None
         except (URLError, OSError, TimeoutError):
+            broker_read_control.count(self,path,'failures')
             raise SyncError('BROKER_CONNECTION_FAILED') from None
         except (ValueError, UnicodeError):
             raise SyncError('BROKER_RESPONSE_INVALID') from None
@@ -112,29 +130,71 @@ class AccountSync:
             raise SyncError('COMPLETE_BROKER_RESPONSE_REQUIRED')
         return response.get('data')
 
-    def poll(self, *, wait=False):
+    def poll(self, *, wait=False, background=False, prefetch_reconciliation=False):
+        requested = self.clock()
+        contended = self.poll_lock.locked()
         acquired = self.poll_lock.acquire(timeout=15) if wait and self.enabled else self.poll_lock.acquire(blocking=False) if self.enabled else False
         if not acquired:
             return False
         started = self.clock()
+        lease = None
         try:
-            accounts = self._data('/accounts')
-            matches = [a for a in accounts if isinstance(a, dict) and a.get('name') == self.name] if isinstance(accounts, list) else []
-            if (len(matches) != 1 or str(matches[0].get('accountId')) != self.account
-                    or matches[0].get('environment') != self.environment
-                    or matches[0].get('active') is not True or matches[0].get('archived') is True):
-                raise SyncError('BROKER_ACCOUNT_BINDING_CHANGED_OR_INACTIVE')
+            # Share a completed concurrent full reconciliation, not an arbitrary
+            # old snapshot. Sequential pre-entry refreshes still fetch anew.
+            if wait and contended:
+                import directional_account_reconciliation as rec
+                prior=rec.state(self)
+                snap=self.snapshot()
+                if (prior.get('verified') and snap and snap['observed_at']>=requested
+                        and prior.get('snapshot_started_ms')==self.last_forced_snapshot_ms
+                        and prior['snapshot_started_ms']>=int((requested-2)*1000)):
+                    return True
+            budget=broker_read_control.status(self)
+            if budget['remaining_seconds']>0:
+                raise SyncError('BROKER_READ_BACKOFF_'+budget['reason'])
+            # Kernel lock spans workers sharing the volume and releases on
+            # crash. No timeout may steal it from a still-running broker read.
+            self.path.parent.mkdir(parents=True,exist_ok=True)
+            lease=open(str(self.path)+'.'+self.binding+'.poll.lock','a')
+            try:fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return False
+            # A second worker must not repeat the same background cycle just
+            # after the first releases its lock. Explicit pre-entry/protection
+            # refreshes never use this shortcut.
+            if background and not wait and self.identity_day is not None:
+                previous = self.snapshot()
+                if (previous and self.state()['current']
+                        and 0 <= started-previous['read_started_at'] < self.interval):
+                    return True
+            self.force_reconciliation = wait
+            day=datetime.fromtimestamp(started,NY).date().isoformat()
+            if self.identity_day != day:
+                accounts = self._data('/accounts')
+                matches = [a for a in accounts if isinstance(a, dict) and a.get('name') == self.name] if isinstance(accounts, list) else []
+                if (len(matches) != 1 or str(matches[0].get('accountId')) != self.account
+                        or matches[0].get('environment') != self.environment
+                        or matches[0].get('active') is not True or matches[0].get('archived') is True):
+                    raise SyncError('BROKER_ACCOUNT_BINDING_CHANGED_OR_INACTIVE')
+                self.identity_day = day
+            import directional_account_reconciliation as risk
+            # Slow full-history and margin reads precede the live inventory.
+            # Keep read_started_at truthful: it is the start of the account /
+            # positions / orders / fills snapshot, never a refreshed old stamp.
+            # Entry sizing/final validation opt in. Protective refreshes keep
+            # inventory first; every explicit refresh still reads fees anew.
+            inputs = risk.read_inputs(self) if wait and prefetch_reconciliation else None
+            started = self.clock()
             prefix = '/accounts/' + quote(self.name, safe='')
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                jobs = {key: pool.submit(self._data, prefix+suffix) for key, suffix in
-                        [('account',''),('positions','/positions'),('orders','/orders'),('fills','/fills')]}
-                values = {key: job.result() for key, job in jobs.items()}
+            # No burst of parallel account reads; stop immediately on a 429.
+            values = {key:self._data(prefix+suffix) for key,suffix in
+                      [('account',''),('positions','/positions'),('orders','/orders'),('fills','/fills')]}
             finished = self.clock()
             if not 0 <= finished-started <= 12:
                 raise SyncError('BROKER_SNAPSHOT_TOO_SLOW')
             account = values['account']
             if (not isinstance(account, dict) or str(account.get('accountId')) != self.account
-                    or account.get('name') != self.name or account.get('environment') != self.environment):
+                    or account.get('name') != self.name or account.get('environment') != self.environment
+                    or account.get('active') is False or account.get('archived') is True):
                 raise SyncError('BROKER_ACCOUNT_READ_MISMATCH')
             balance = account.get('balance', {})
             if any(not finite(balance.get(k)) for k in ('netLiq','totalCashValue')):
@@ -150,6 +210,14 @@ class AccountSync:
                         raise SyncError('BROKER_FILL_ID_REQUIRED')
             snapshot = dict(observed_at=finished, read_started_at=started, **values)
             fingerprint = hashlib.sha256(encode(values).encode()).hexdigest()
+            import directional_account_reconciliation as risk
+            # Reassess unchanged inputs locally before publication. No network
+            # work here: native protection must still receive snapshots promptly.
+            prepared_risk = risk.refresh(self, snapshot, persist=False, cached_only=True, inputs=inputs)
+            published_risk = prepared_risk if prepared_risk is not None else dict(
+                verified=False, controls=None, account_binding=self.binding,
+                observed_at_ms=int(finished*1000), snapshot_started_ms=int(started*1000),
+                missing=['account_risk_reconciliation_refresh_pending'])
             with self.connect() as c:
                 c.execute('BEGIN IMMEDIATE')
                 for fill in values['fills']:
@@ -165,6 +233,7 @@ class AccountSync:
                 c.execute('INSERT OR REPLACE INTO account_snapshots VALUES(?,?,?)', (self.binding,finished,encode(snapshot)))
                 c.execute('INSERT OR IGNORE INTO account_changes VALUES(?,?,?,?)', (self.binding,fingerprint,finished,encode(values)))
                 c.execute('INSERT OR REPLACE INTO sync_attempts VALUES(?,?,NULL)', (self.binding,finished))
+                risk.store(c, self.binding, published_risk)
             # The complete account snapshot is committed before order reconciliation.
             # A failed order-specific read must not erase a valid account balance.
             callback = getattr(self, 'after_poll', None)
@@ -174,14 +243,31 @@ class AccountSync:
                     self.reconciliation_error = None
                 except Exception:
                     self.reconciliation_error = 'NATIVE_RECONCILIATION_FAILED'
+            if wait and prepared_risk is not None:
+                self.last_forced_snapshot_ms=int(snapshot['read_started_at']*1000)
+            # Changed inputs, restart, cache expiry and pre-entry checks still
+            # require provider reads. Pending is blocked, never old approval.
+            if prepared_risk is None:
+                try:
+                    risk.refresh(self, snapshot)
+                    if wait:self.last_forced_snapshot_ms=int(snapshot['read_started_at']*1000)
+                except Exception:
+                    pass  # the atomically published pending result stays blocked
             return True
         except Exception as exc:
+            # Throttling does not change account identity. Auth, transport or
+            # schema failures do require identity revalidation after recovery.
+            if not str(exc).startswith(('BROKER_HTTP_429','BROKER_READ_BACKOFF_')):
+                self.identity_day = None
+            self.reconciliation_cache = None
             error = str(exc) if isinstance(exc, SyncError) else 'BROKER_SYNC_FAILED'
             with self.connect() as c:
                 c.execute('INSERT OR REPLACE INTO sync_attempts VALUES(?,?,?)', (self.binding,self.clock(),error))
             return False
         finally:
-            self.poll_lock.release()
+            try:
+                if lease:lease.close()
+            finally:self.poll_lock.release()
 
     def snapshot(self):
         if not self.enabled:
@@ -199,6 +285,9 @@ class AccountSync:
             fills = c.execute('SELECT count(*) FROM broker_fills WHERE binding=?', (self.binding,)).fetchone()[0]
         age = None if not snapshot else self.clock()-snapshot['read_started_at']
         error = attempt['error'] if attempt else None
+        read_budget = broker_read_control.status(self)
+        if read_budget['remaining_seconds']>0:
+            error='BROKER_READ_BACKOFF_'+read_budget['reason']
         current = bool(snapshot and not error and 0 <= age <= 30)
         balance = snapshot['account']['balance'] if snapshot else {}
         return dict(enabled=True, provider='CrossTrade', state='CURRENT' if current else 'ERROR' if error else 'STALE' if snapshot else 'WAITING',
@@ -211,9 +300,10 @@ class AccountSync:
             session_fills=len(snapshot['fills']) if snapshot else None, stored_fills=fills,
             poll_interval_seconds=self.interval,
             reconciliation_error=getattr(self,'reconciliation_error',None),
+            read_budget=read_budget,
             reconciliation='Broker account inventory and equity; native order IDs reconcile individual outcomes when selected.')
 
-    def entry_blocker(self, *, refresh=False):
+    def entry_blocker(self, *, refresh=False, pending_order_id=None):
         if not self.enabled:
             return None
         if refresh and not self.poll(wait=True):
@@ -225,7 +315,27 @@ class AccountSync:
             return 'broker:account_has_positions_or_orders'
         import builder_crosstrade
         if getattr(self,'reconciliation_error',None): return 'broker:native_reconciliation_failed'
-        return builder_crosstrade.entry_blocker()
+        return (builder_crosstrade.entry_blocker(pending_order_id=pending_order_id)
+                if pending_order_id is not None else builder_crosstrade.entry_blocker())
+
+    def last_confirmed_fill(self):
+        """Activity evidence survives session reset; it does not settle costs."""
+        if not self.enabled:return None
+        with self.connect() as c:
+            rows=c.execute('SELECT payload FROM broker_fills WHERE binding=?',(self.binding,)).fetchall()
+        found=[]
+        for row in rows:
+            try:
+                f=json.loads(row[0]);at=datetime.fromisoformat(f['timestamp'].replace('Z','+00:00'))
+                if (at.tzinfo is None or not 0<at.timestamp()<=self.clock()
+                        or f.get('active') is not True or type(f.get('id')) is not int or f['id']<=0
+                        or type(f.get('qty')) is not int or f['qty']<=0
+                        or f.get('action') not in ('Buy','Sell')
+                        or f.get('accountId') is not None and str(f['accountId'])!=self.account):continue
+                found.append((at.timestamp(),dict(date=at.astimezone(NY).date().isoformat(),
+                    et=at.astimezone(NY).isoformat(),strat='Broker-confirmed fill',qty=f['qty'])))
+            except (ValueError,KeyError,TypeError,OverflowError):continue
+        return max(found,key=lambda item:item[0])[1] if found else None
 
     def start(self):
         if not self.enabled or self.thread is not None:
@@ -233,12 +343,16 @@ class AccountSync:
         def run():
             while True:
                 try:
-                    self.poll()
+                    self.poll(background=True)
                 except Exception:
                     # Storage failures must not kill future recovery attempts.
                     # The old timestamp remains stale and entry checks block.
                     pass
-                time.sleep(self.interval)
+                # Provider cooldown is durable and shared with native GETs.
+                # Keep this worker alive to resume after the indicated delay.
+                try:delay=max(self.interval,broker_read_control.status(self)['remaining_seconds'])
+                except Exception:delay=self.interval
+                time.sleep(min(delay,60))
         self.thread = threading.Thread(target=run, daemon=True, name='builder-broker-read-sync')
         self.thread.start()
 
@@ -255,8 +369,8 @@ def state():
     return instance().state()
 
 
-def entry_blocker(*, refresh=False):
-    return instance().entry_blocker(refresh=refresh)
+def entry_blocker(*, refresh=False, pending_order_id=None):
+    return instance().entry_blocker(refresh=refresh, pending_order_id=pending_order_id)
 
 
 def overlay_equity(saved_state):
